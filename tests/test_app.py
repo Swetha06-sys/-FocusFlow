@@ -19,7 +19,7 @@ class AppBehaviorTests(unittest.TestCase):
             app.button[0].click().run()
 
         self.assertFalse(app.exception)
-        self.assertTrue(any("OpenAI is not configured" in item.value for item in app.info))
+        self.assertTrue(any("Gemini is not configured" in item.value for item in app.info))
         self.assertEqual(len(app.checkbox), 4)
         self.assertTrue(
             any("personal productivity" in item.value.lower() for item in app.markdown)
@@ -44,8 +44,8 @@ class AppBehaviorTests(unittest.TestCase):
             ],
         }
         with (
-            patch.dict(os.environ, {"OPENAI_API_KEY": "unit-test-key"}),
-            patch("planning_service.generate_openai_plan", return_value=llm_plan),
+            patch.dict(os.environ, {"GEMINI_API_KEY": "unit-test-key"}),
+            patch("planning_service.generate_gemini_plan", return_value=llm_plan),
         ):
             app = AppTest.from_file(
                 str(Path(__file__).resolve().parents[1] / "app.py"),
@@ -58,7 +58,7 @@ class AppBehaviorTests(unittest.TestCase):
 
             self.assertFalse(app.exception)
             self.assertEqual(len(app.checkbox), 3)
-            self.assertTrue(any("AI-powered plan generated" in item.value for item in app.success))
+            self.assertTrue(any("AI-powered plan generated with Gemini" in item.value for item in app.success))
             self.assertTrue(any("0 of 3 steps complete" in item.value for item in app.markdown))
             self.assertTrue(any("does not fit before the deadline" in item.value for item in app.warning))
 

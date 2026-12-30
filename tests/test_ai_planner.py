@@ -1,14 +1,19 @@
 import json
 import unittest
 from datetime import date
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from ai_planner import (
-    OpenAIPlannerError,
+    DEFAULT_GEMINI_MODEL,
+    GeminiTransportError,
+    GeminiTransportTimeout,
+    GeminiPlannerError,
     PlanValidationError,
-    generate_openai_plan,
+    generate_gemini_plan,
     validate_plan,
 )
+from google.genai.errors import APIError
 
 
 def sample_plan(objective, domain):
@@ -70,28 +75,15 @@ class ValidatePlanTests(unittest.TestCase):
         with self.assertRaises(PlanValidationError):
             validate_plan(data, "Plan a team workshop")
 
-    def test_sends_deadline_availability_and_strict_schema_to_openai(self):
+    def test_sends_deadline_availability_and_structured_schema_to_gemini(self):
         task = "Prepare a two-week launch for a neighborhood bakery"
         plan = sample_plan(task, "Bakery launch")
-        envelope = {
-            "choices": [
-                {"message": {"content": json.dumps(plan)}},
-            ]
-        }
-
-        class FakeResponse:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *_args):
-                return False
-
-            def read(self):
-                return json.dumps(envelope).encode("utf-8")
+        generated_response = SimpleNamespace(text=json.dumps(plan))
 
         deadline = date(2027, 1, 14)
-        with patch("ai_planner.urlopen", return_value=FakeResponse()) as urlopen_mock:
-            result = generate_openai_plan(
+        with patch("ai_planner.genai.Client") as client_factory:
+            client_factory.return_value.models.generate_content.return_value = generated_response
+            result = generate_gemini_plan(
                 task=task,
                 deadline=deadline,
                 available_minutes_per_day=90,
@@ -99,25 +91,60 @@ class ValidatePlanTests(unittest.TestCase):
             )
 
         self.assertEqual(result["domain"], "Bakery launch")
-        request = urlopen_mock.call_args.args[0]
-        self.assertEqual(request.get_header("Authorization"), "Bearer unit-test-key")
-        request_body = json.loads(request.data)
-        user_input = json.loads(request_body["messages"][1]["content"])
+        client_factory.assert_called_once_with(api_key="unit-test-key")
+        generate_content = client_factory.return_value.models.generate_content
+        self.assertEqual(generate_content.call_args.kwargs["model"], DEFAULT_GEMINI_MODEL)
+        user_input = json.loads(generate_content.call_args.kwargs["contents"])
         self.assertEqual(user_input["deadline"], deadline.isoformat())
         self.assertEqual(user_input["available_minutes_per_day"], 90)
-        self.assertEqual(request_body["response_format"]["json_schema"]["strict"], True)
-        self.assertIn("generic repeated steps", request_body["messages"][0]["content"])
+        config = generate_content.call_args.kwargs["config"]
+        self.assertEqual(config["response_mime_type"], "application/json")
+        self.assertEqual(config["response_schema"]["required"], ["objective", "domain", "context", "steps"])
+        self.assertIn("generic repeated steps", config["system_instruction"])
 
     def test_translates_provider_errors_without_exposing_credentials(self):
-        with patch("ai_planner.urlopen", side_effect=TimeoutError()):
-            with self.assertRaisesRegex(OpenAIPlannerError, "timed out") as caught:
-                generate_openai_plan(
-                    "Prepare a presentation",
-                    None,
-                    120,
-                    "unit-test-secret",
-                )
+        with patch("ai_planner.genai.Client", side_effect=TimeoutError()):
+            with self.assertRaisesRegex(GeminiPlannerError, "timed out") as caught:
+                generate_gemini_plan("Prepare a presentation", None, 120, "unit-test-secret")
         self.assertNotIn("unit-test-secret", str(caught.exception))
+
+    def test_reports_authentication_quota_and_request_errors_safely(self):
+        cases = (
+            (401, "rejected the configured API key"),
+            (403, "rejected the configured API key"),
+            (429, "quota or rate limit"),
+            (500, "Gemini API request failed (HTTP 500)"),
+        )
+        for status_code, expected_message in cases:
+            with self.subTest(status_code=status_code):
+                with patch(
+                    "ai_planner.genai.Client",
+                    side_effect=APIError(code=status_code, response_json={"error": {"message": "provider details"}}),
+                ):
+                    with self.assertRaises(GeminiPlannerError) as caught:
+                        generate_gemini_plan("Plan a workshop", None, 90, "unit-test-secret")
+                self.assertIn(expected_message, str(caught.exception))
+
+    def test_reports_connectivity_and_timeout_errors_without_credentials(self):
+        failures = (
+            (GeminiTransportTimeout("request timed out"), "timed out"),
+            (GeminiTransportError("connection failed"), "could not be reached"),
+        )
+        for error, expected_message in failures:
+            with self.subTest(expected_message=expected_message):
+                with patch("ai_planner.genai.Client", side_effect=error):
+                    with self.assertRaises(GeminiPlannerError) as caught:
+                        generate_gemini_plan("Plan a workshop", None, 90, "unit-test-secret")
+                self.assertIn(expected_message, str(caught.exception))
+                self.assertNotIn("unit-test-secret", str(caught.exception))
+
+    def test_rejects_empty_response(self):
+        with patch("ai_planner.genai.Client") as client_factory:
+            client_factory.return_value.models.generate_content.return_value = SimpleNamespace(
+                text=None
+            )
+            with self.assertRaisesRegex(GeminiPlannerError, "empty planning response"):
+                generate_gemini_plan("Plan a workshop", None, 90, "unit-test-key")
 
 
 if __name__ == "__main__":

@@ -8,9 +8,9 @@ import os
 from typing import Mapping
 
 from ai_planner import (
-    DEFAULT_OPENAI_MODEL,
-    OpenAIPlannerError,
-    generate_openai_plan,
+    DEFAULT_GEMINI_MODEL,
+    GeminiPlannerError,
+    generate_gemini_plan,
 )
 from planner import build_plan
 
@@ -40,18 +40,18 @@ class PlanningResult:
     notice: str | None
 
 
-def load_openai_api_key(secrets: Mapping | None = None) -> str | None:
-    """Read credentials from the environment first, then Streamlit secrets."""
-    environment_key = os.environ.get("OPENAI_API_KEY", "").strip()
-    if environment_key:
-        return environment_key
-    if secrets is None:
-        return None
-    try:
-        secret_key = secrets.get("OPENAI_API_KEY")
-    except (FileNotFoundError, KeyError):
-        return None
-    return secret_key.strip() if isinstance(secret_key, str) and secret_key.strip() else None
+def load_gemini_api_key(secrets: Mapping | None = None) -> str | None:
+    """Read the Streamlit secret first, with an environment fallback for local use."""
+    if secrets is not None:
+        try:
+            secret_key = secrets["GEMINI_API_KEY"]
+        except (FileNotFoundError, KeyError):
+            secret_key = None
+        if isinstance(secret_key, str) and secret_key.strip():
+            return secret_key.strip()
+
+    environment_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    return environment_key or None
 
 
 def enrich_legacy_plan(plan: dict) -> dict:
@@ -63,7 +63,7 @@ def enrich_legacy_plan(plan: dict) -> dict:
     plan.setdefault(
         "context",
         "This plan was generated locally from task patterns. "
-        "Add an OpenAI API key for request-specific context and subtasks.",
+        "Add a Gemini API key for request-specific context and subtasks.",
     )
     plan["steps"] = [dict(step) for step in plan["steps"]]
     for step in plan["steps"]:
@@ -88,31 +88,31 @@ def create_task_plan(
     deadline: date | None,
     available_minutes_per_day: int,
     api_key: str | None,
-    model: str = DEFAULT_OPENAI_MODEL,
+    model: str = DEFAULT_GEMINI_MODEL,
 ) -> PlanningResult:
     """Create an LLM plan when possible; clearly fall back to the existing planner."""
     if api_key:
         try:
-            plan = generate_openai_plan(
+            plan = generate_gemini_plan(
                 task=task,
                 deadline=deadline,
                 available_minutes_per_day=available_minutes_per_day,
                 api_key=api_key,
                 model=model,
             )
-            return PlanningResult(plan=plan, source="openai", notice=None)
-        except OpenAIPlannerError as error:
+            return PlanningResult(plan=plan, source="gemini", notice=None)
+        except GeminiPlannerError as error:
             return PlanningResult(
                 plan=_offline_plan(task),
                 source="offline",
-                notice=f"OpenAI planning was unavailable ({error}). Showing the offline starter plan instead.",
+                notice=f"Gemini planning was unavailable ({error}). Showing the offline starter plan instead.",
             )
 
     return PlanningResult(
         plan=_offline_plan(task),
         source="offline",
         notice=(
-            "OpenAI is not configured. Showing the offline starter plan; add "
-            "OPENAI_API_KEY or a Streamlit secret to enable tailored AI plans."
+            "Gemini is not configured. Showing the offline starter plan; add "
+            "GEMINI_API_KEY to Streamlit secrets to enable tailored AI plans."
         ),
     )

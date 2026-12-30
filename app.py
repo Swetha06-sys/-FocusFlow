@@ -7,9 +7,9 @@ import uuid
 
 import streamlit as st
 
-from ai_planner import DEFAULT_OPENAI_MODEL
+from ai_planner import DEFAULT_GEMINI_MODEL
 from planner import format_duration, infer_deadline
-from planning_service import create_task_plan, enrich_legacy_plan, load_openai_api_key
+from planning_service import create_task_plan, enrich_legacy_plan, load_gemini_api_key
 from scheduler import build_daily_schedule
 
 
@@ -283,8 +283,8 @@ with st.form("task_form", clear_on_submit=False):
         use_container_width=True,
     )
 st.markdown(
-    '<div class="planning-input-note">With OpenAI enabled, your task, deadline, and daily availability '
-    'are sent to OpenAI. Otherwise, planning stays local.</div>',
+    '<div class="planning-input-note">With Gemini enabled, your task, deadline, and daily availability '
+    'are sent to Google. Otherwise, planning stays local.</div>',
     unsafe_allow_html=True,
 )
 
@@ -292,8 +292,8 @@ if submitted:
     if not task_text.strip():
         st.warning("Describe a task first, and I’ll turn it into a plan.")
     else:
-        api_key = load_openai_api_key(st.secrets)
-        model = os.environ.get("OPENAI_MODEL", DEFAULT_OPENAI_MODEL).strip() or DEFAULT_OPENAI_MODEL
+        api_key = load_gemini_api_key(st.secrets)
+        model = os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
         planning_deadline = deadline or infer_deadline(task_text.strip())
         with st.spinner("Understanding your goal and building a practical plan..."):
             result = create_task_plan(
@@ -326,8 +326,8 @@ if plan:
     done_count = sum(step["completed"] for step in steps)
     remaining_minutes = sum(step["minutes"] for step in steps if not step["completed"])
 
-    if st.session_state.get("plan_source") == "openai":
-        st.success("AI-powered plan generated with OpenAI.")
+    if st.session_state.get("plan_source") == "gemini":
+        st.success("AI-powered plan generated with Gemini.")
     elif st.session_state.get("plan_notice"):
         st.info(st.session_state.plan_notice)
 
@@ -475,7 +475,7 @@ else:
     )
 
 st.markdown(
-    '<div class="footer-note">OpenAI generates task-specific plans when configured; '
+    '<div class="footer-note">Gemini generates task-specific plans when configured; '
     'otherwise the local planner is used. Estimates are a helpful starting point, not a deadline.</div>',
     unsafe_allow_html=True,
 )

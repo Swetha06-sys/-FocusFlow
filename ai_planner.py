@@ -1,24 +1,28 @@
-"""OpenAI task planning integration and response validation."""
+"""Google Gemini task planning integration and response validation."""
 
 from __future__ import annotations
 
 from datetime import date
 import json
 from typing import Any
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from google import genai
+from google.genai.errors import APIError
+try:
+    from httpx2 import TimeoutException as GeminiTransportTimeout
+    from httpx2 import TransportError as GeminiTransportError
+except ImportError:
+    from httpx import TimeoutException as GeminiTransportTimeout
+    from httpx import TransportError as GeminiTransportError
 
 
-OPENAI_CHAT_COMPLETIONS_URL = "https://api.openai.com/v1/chat/completions"
-DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
-REQUEST_TIMEOUT_SECONDS = 30
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 
 
-class OpenAIPlannerError(Exception):
+class GeminiPlannerError(Exception):
     """A provider or response error that can safely fall back to offline planning."""
 
 
-class PlanValidationError(OpenAIPlannerError):
+class PlanValidationError(GeminiPlannerError):
     """The provider returned a plan that does not match the application contract."""
 
 
@@ -64,42 +68,42 @@ Return only the JSON object matching the requested schema."""
 def validate_plan(data: Any, task: str) -> dict:
     """Validate and normalize provider output before it reaches the UI."""
     if not isinstance(data, dict):
-        raise PlanValidationError("OpenAI returned a plan in an invalid format.")
+        raise PlanValidationError("Gemini returned a plan in an invalid format.")
 
     text_fields = ("objective", "domain", "context")
     normalized_text: dict[str, str] = {}
     for field in text_fields:
         value = data.get(field)
         if not isinstance(value, str) or not value.strip():
-            raise PlanValidationError(f"OpenAI returned a plan without {field}.")
+            raise PlanValidationError(f"Gemini returned a plan without {field}.")
         normalized_text[field] = " ".join(value.split())[:600]
 
     raw_steps = data.get("steps")
     if not isinstance(raw_steps, list) or not 3 <= len(raw_steps) <= 8:
-        raise PlanValidationError("OpenAI must return between 3 and 8 actionable steps.")
+        raise PlanValidationError("Gemini must return between 3 and 8 actionable steps.")
 
     steps = []
     seen_titles = set()
     for raw_step in raw_steps:
         if not isinstance(raw_step, dict):
-            raise PlanValidationError("OpenAI returned a malformed task step.")
+            raise PlanValidationError("Gemini returned a malformed task step.")
         values = {}
         for field, max_length in (("title", 160), ("detail", 500), ("priority_reason", 300)):
             value = raw_step.get(field)
             if not isinstance(value, str) or not value.strip():
-                raise PlanValidationError(f"OpenAI returned a step without {field.replace('_', ' ')}.")
+                raise PlanValidationError(f"Gemini returned a step without {field.replace('_', ' ')}.")
             values[field] = " ".join(value.split())[:max_length]
         title_key = values["title"].casefold()
         if title_key in seen_titles:
-            raise PlanValidationError("OpenAI returned duplicate task steps.")
+            raise PlanValidationError("Gemini returned duplicate task steps.")
         seen_titles.add(title_key)
 
         priority = raw_step.get("priority")
         if priority not in {"High", "Medium", "Low"}:
-            raise PlanValidationError("OpenAI returned an invalid task priority.")
+            raise PlanValidationError("Gemini returned an invalid task priority.")
         minutes = raw_step.get("minutes")
         if type(minutes) is not int or not 5 <= minutes <= 1440:
-            raise PlanValidationError("OpenAI returned an invalid time estimate.")
+            raise PlanValidationError("Gemini returned an invalid time estimate.")
         steps.append(
             {
                 **values,
@@ -121,72 +125,58 @@ def validate_plan(data: Any, task: str) -> dict:
     }
 
 
-def _build_messages(task: str, deadline: date | None, available_minutes_per_day: int) -> list[dict]:
-    request_context = {
-        "task": task,
-        "deadline": deadline.isoformat() if deadline else None,
-        "available_minutes_per_day": available_minutes_per_day,
-    }
-    return [
-        {"role": "system", "content": _SYSTEM_PROMPT},
-        {"role": "user", "content": json.dumps(request_context, ensure_ascii=False)},
-    ]
+def _build_request_context(task: str, deadline: date | None, available_minutes_per_day: int) -> str:
+    return json.dumps(
+        {
+            "task": task,
+            "deadline": deadline.isoformat() if deadline else None,
+            "available_minutes_per_day": available_minutes_per_day,
+        },
+        ensure_ascii=False,
+    )
 
 
-def generate_openai_plan(
+def generate_gemini_plan(
     task: str,
     deadline: date | None,
     available_minutes_per_day: int,
     api_key: str,
-    model: str = DEFAULT_OPENAI_MODEL,
+    model: str = DEFAULT_GEMINI_MODEL,
 ) -> dict:
-    """Request a structured plan from OpenAI and validate its complete shape."""
+    """Request a structured plan from Gemini and validate its complete shape."""
     if not api_key.strip():
-        raise OpenAIPlannerError("OpenAI credentials are not configured.")
+        raise GeminiPlannerError("Gemini credentials are not configured.")
 
-    request_body = {
-        "model": model,
-        "messages": _build_messages(task, deadline, available_minutes_per_day),
-        "response_format": {
-            "type": "json_schema",
-            "json_schema": {
-                "name": "focusflow_task_plan",
-                "strict": True,
-                "schema": _PLAN_SCHEMA,
+    try:
+        client = genai.Client(api_key=api_key.strip())
+        response = client.models.generate_content(
+            model=model,
+            contents=_build_request_context(task, deadline, available_minutes_per_day),
+            config={
+                "system_instruction": _SYSTEM_PROMPT,
+                "response_mime_type": "application/json",
+                "response_schema": _PLAN_SCHEMA,
             },
-        },
-    }
-    request = Request(
-        OPENAI_CHAT_COMPLETIONS_URL,
-        data=json.dumps(request_body).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {api_key.strip()}",
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
-
-    try:
-        with urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
-            response_body = response.read()
-    except HTTPError as error:
-        if error.code == 401:
-            message = "OpenAI rejected the configured API credentials."
-        elif error.code == 429:
-            message = "OpenAI is rate-limited or the configured quota is unavailable."
+        )
+    except APIError as error:
+        status_code = getattr(error, "code", None)
+        if status_code in (401, 403):
+            message = "Gemini rejected the configured API key. Check that the key is valid and Gemini API access is enabled."
+        elif status_code == 429:
+            message = "Gemini quota or rate limit was reached. Check the project's Gemini API quota and billing."
         else:
-            message = f"OpenAI returned an HTTP {error.code} response."
-        raise OpenAIPlannerError(message) from error
-    except TimeoutError as error:
-        raise OpenAIPlannerError("The OpenAI request timed out.") from error
-    except URLError as error:
-        raise OpenAIPlannerError("OpenAI could not be reached.") from error
+            message = f"Gemini API request failed (HTTP {status_code})."
+        raise GeminiPlannerError(message) from error
+    except (TimeoutError, GeminiTransportTimeout) as error:
+        raise GeminiPlannerError("The Gemini API request timed out.") from error
+    except (ConnectionError, GeminiTransportError) as error:
+        raise GeminiPlannerError("Gemini could not be reached. Check the network connection and try again.") from error
 
     try:
-        envelope = json.loads(response_body.decode("utf-8"))
-        content = envelope["choices"][0]["message"]["content"]
-        result = json.loads(content)
-    except (UnicodeDecodeError, json.JSONDecodeError, KeyError, IndexError, TypeError) as error:
-        raise OpenAIPlannerError("OpenAI returned an unreadable planning response.") from error
+        if not response.text:
+            raise GeminiPlannerError("Gemini returned an empty planning response.")
+        result = json.loads(response.text)
+    except (json.JSONDecodeError, TypeError) as error:
+        raise GeminiPlannerError("Gemini returned an unreadable planning response.") from error
 
     return validate_plan(result, task)
