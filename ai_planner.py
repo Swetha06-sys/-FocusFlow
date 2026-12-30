@@ -4,9 +4,13 @@ from __future__ import annotations
 
 from datetime import date
 import json
+import re
 from typing import Any
+
 from google import genai
 from google.genai.errors import APIError
+from google.genai import types
+
 try:
     from httpx2 import TimeoutException as GeminiTransportTimeout
     from httpx2 import TransportError as GeminiTransportError
@@ -26,7 +30,7 @@ class PlanValidationError(GeminiPlannerError):
     """The provider returned a plan that does not match the application contract."""
 
 
-_PLAN_SCHEMA = {
+_PLAN_SCHEMA = types.Schema.model_validate({
     "type": "object",
     "properties": {
         "objective": {"type": "string"},
@@ -50,7 +54,7 @@ _PLAN_SCHEMA = {
     },
     "required": ["objective", "domain", "context", "steps"],
     "additionalProperties": False,
-}
+})
 
 _SYSTEM_PROMPT = """You are FocusFlow, a practical task-planning assistant.
 Understand the user's intended outcome and the domain-specific context before
@@ -136,6 +140,66 @@ def _build_request_context(task: str, deadline: date | None, available_minutes_p
     )
 
 
+def _safe_api_error(error: APIError, api_key: str) -> GeminiPlannerError:
+    status_code = getattr(error, "code", None)
+    if status_code in (401, 403):
+        message = "Gemini rejected the configured API key."
+    elif status_code == 429:
+        message = "Gemini quota or rate limit was reached."
+    else:
+        message = f"Gemini API request failed (HTTP {status_code})."
+
+    detail = getattr(error, "message", None)
+    if isinstance(detail, str) and detail:
+        detail = detail.replace(api_key, "[REDACTED]")
+        detail = re.sub(r"\bAIza[0-9A-Za-z_-]{20,}\b", "[REDACTED]", detail)
+        detail = re.sub(
+            r"(?i)\b(api[\s_-]?key|x-goog-api-key)(\s*[:=]\s*)[^\s,;]+",
+            r"\1\2[REDACTED]",
+            detail,
+        )
+        detail = " ".join(detail.split())[:400]
+        if detail:
+            message = f"{message} Provider detail: {detail}"
+    return GeminiPlannerError(message)
+
+
+def _generate_gemini_text(
+    api_key: str,
+    model: str,
+    contents: str,
+    config: types.GenerateContentConfig | None = None,
+) -> str:
+    if not api_key.strip():
+        raise GeminiPlannerError("Gemini credentials are not configured.")
+
+    request: dict[str, Any] = {"model": model, "contents": contents}
+    if config is not None:
+        request["config"] = config
+
+    try:
+        response = genai.Client(api_key=api_key.strip()).models.generate_content(**request)
+    except APIError as error:
+        raise _safe_api_error(error, api_key.strip()) from None
+    except (TimeoutError, GeminiTransportTimeout):
+        raise GeminiPlannerError("The Gemini API request timed out.") from None
+    except (ConnectionError, GeminiTransportError):
+        raise GeminiPlannerError("Gemini could not be reached. Check the network connection and try again.") from None
+
+    if not response.text:
+        raise GeminiPlannerError("Gemini returned an empty planning response.")
+    return response.text
+
+
+def generate_gemini_diagnostic(api_key: str, model: str = DEFAULT_GEMINI_MODEL) -> str:
+    """Make a minimal plain-text request to check model availability and connectivity."""
+    return _generate_gemini_text(
+        api_key=api_key,
+        model=model,
+        contents="Reply with exactly: OK.",
+    )
+
+
 def generate_gemini_plan(
     task: str,
     deadline: date | None,
@@ -144,38 +208,19 @@ def generate_gemini_plan(
     model: str = DEFAULT_GEMINI_MODEL,
 ) -> dict:
     """Request a structured plan from Gemini and validate its complete shape."""
-    if not api_key.strip():
-        raise GeminiPlannerError("Gemini credentials are not configured.")
-
+    config = types.GenerateContentConfig(
+        system_instruction=_SYSTEM_PROMPT,
+        response_mime_type="application/json",
+        response_schema=_PLAN_SCHEMA,
+    )
+    response_text = _generate_gemini_text(
+        api_key=api_key,
+        model=model,
+        contents=_build_request_context(task, deadline, available_minutes_per_day),
+        config=config,
+    )
     try:
-        client = genai.Client(api_key=api_key.strip())
-        response = client.models.generate_content(
-            model=model,
-            contents=_build_request_context(task, deadline, available_minutes_per_day),
-            config={
-                "system_instruction": _SYSTEM_PROMPT,
-                "response_mime_type": "application/json",
-                "response_schema": _PLAN_SCHEMA,
-            },
-        )
-    except APIError as error:
-        status_code = getattr(error, "code", None)
-        if status_code in (401, 403):
-            message = "Gemini rejected the configured API key. Check that the key is valid and Gemini API access is enabled."
-        elif status_code == 429:
-            message = "Gemini quota or rate limit was reached. Check the project's Gemini API quota and billing."
-        else:
-            message = f"Gemini API request failed (HTTP {status_code})."
-        raise GeminiPlannerError(message) from error
-    except (TimeoutError, GeminiTransportTimeout) as error:
-        raise GeminiPlannerError("The Gemini API request timed out.") from error
-    except (ConnectionError, GeminiTransportError) as error:
-        raise GeminiPlannerError("Gemini could not be reached. Check the network connection and try again.") from error
-
-    try:
-        if not response.text:
-            raise GeminiPlannerError("Gemini returned an empty planning response.")
-        result = json.loads(response.text)
+        result = json.loads(response_text)
     except (json.JSONDecodeError, TypeError) as error:
         raise GeminiPlannerError("Gemini returned an unreadable planning response.") from error
 

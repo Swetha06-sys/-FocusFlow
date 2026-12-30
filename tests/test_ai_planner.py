@@ -1,4 +1,5 @@
 import json
+import os
 import unittest
 from datetime import date
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ from ai_planner import (
     GeminiTransportTimeout,
     GeminiPlannerError,
     PlanValidationError,
+    generate_gemini_diagnostic,
     generate_gemini_plan,
     validate_plan,
 )
@@ -98,9 +100,28 @@ class ValidatePlanTests(unittest.TestCase):
         self.assertEqual(user_input["deadline"], deadline.isoformat())
         self.assertEqual(user_input["available_minutes_per_day"], 90)
         config = generate_content.call_args.kwargs["config"]
-        self.assertEqual(config["response_mime_type"], "application/json")
-        self.assertEqual(config["response_schema"]["required"], ["objective", "domain", "context", "steps"])
-        self.assertIn("generic repeated steps", config["system_instruction"])
+        self.assertEqual(config.response_mime_type, "application/json")
+        serialized_config = config.model_dump(mode="json", by_alias=True, exclude_none=True)
+        self.assertEqual(serialized_config["responseSchema"]["type"], "OBJECT")
+        self.assertEqual(
+            serialized_config["responseSchema"]["properties"]["steps"]["items"]["type"],
+            "OBJECT",
+        )
+        self.assertIn("generic repeated steps", config.system_instruction)
+
+    def test_minimal_plain_text_diagnostic_omits_generation_config(self):
+        with patch("ai_planner.genai.Client") as client_factory:
+            client_factory.return_value.models.generate_content.return_value = SimpleNamespace(
+                text="OK"
+            )
+            result = generate_gemini_diagnostic("unit-test-key")
+
+        self.assertEqual(result, "OK")
+        request = client_factory.return_value.models.generate_content.call_args.kwargs
+        self.assertEqual(
+            request,
+            {"model": DEFAULT_GEMINI_MODEL, "contents": "Reply with exactly: OK."},
+        )
 
     def test_translates_provider_errors_without_exposing_credentials(self):
         with patch("ai_planner.genai.Client", side_effect=TimeoutError()):
@@ -125,6 +146,23 @@ class ValidatePlanTests(unittest.TestCase):
                         generate_gemini_plan("Plan a workshop", None, 90, "unit-test-secret")
                 self.assertIn(expected_message, str(caught.exception))
 
+    def test_includes_provider_diagnostic_without_exposing_credentials(self):
+        api_key = "unit-test-secret"
+        api_error = APIError(
+            code=400,
+            response_json={
+                "error": {
+                    "message": f"Invalid schema type 'object'; api_key={api_key}",
+                }
+            },
+        )
+        with patch("ai_planner.genai.Client", side_effect=api_error):
+            with self.assertRaises(GeminiPlannerError) as caught:
+                generate_gemini_diagnostic(api_key)
+
+        self.assertIn("Invalid schema type 'object'", str(caught.exception))
+        self.assertNotIn(api_key, str(caught.exception))
+
     def test_reports_connectivity_and_timeout_errors_without_credentials(self):
         failures = (
             (GeminiTransportTimeout("request timed out"), "timed out"),
@@ -145,6 +183,24 @@ class ValidatePlanTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(GeminiPlannerError, "empty planning response"):
                 generate_gemini_plan("Plan a workshop", None, 90, "unit-test-key")
+
+
+@unittest.skipUnless(
+    os.environ.get("FOCUSFLOW_RUN_GEMINI_DIAGNOSTIC") == "1",
+    "Set FOCUSFLOW_RUN_GEMINI_DIAGNOSTIC=1 to run the live Gemini diagnostic.",
+)
+class GeminiLiveDiagnosticTests(unittest.TestCase):
+    def test_plain_text_request_checks_live_model_and_connectivity(self):
+        import streamlit as st
+
+        from planning_service import load_gemini_api_key
+
+        api_key = load_gemini_api_key(st.secrets)
+        if not api_key:
+            self.skipTest("GEMINI_API_KEY is not configured in this workspace.")
+        model = os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip()
+
+        self.assertTrue(generate_gemini_diagnostic(api_key, model).strip())
 
 
 if __name__ == "__main__":
