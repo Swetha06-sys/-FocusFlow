@@ -1,6 +1,6 @@
 # FocusFlow — AI Task Assistant
 
-A Streamlit task assistant that turns natural-language goals into specific, prioritized steps, explains each priority, estimates focused work time, and distributes incomplete work into a daily schedule. Completion state and progress remain available for the current browser session.
+FocusFlow is a Streamlit AI task-planning assistant that transforms natural-language goals into actionable, prioritized steps with focused-work estimates, intelligent daily scheduling, and progress tracking. It uses OpenAI when configured and includes an offline planning fallback. Completion state and progress remain available for the current browser session.
 
 ## Run locally
 
